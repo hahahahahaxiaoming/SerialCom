@@ -83,6 +83,7 @@ namespace SerialCom
         bool statusError, changingSendMode;
         readonly bool persistSettings;
         SerialSettingsDialog settingsDialog;
+        Icon captionIcon, bigIcon;
         public MonitorWindow(bool persistSettings = true)
         {
             this.persistSettings = persistSettings;
@@ -96,6 +97,7 @@ namespace SerialCom
             MinimumSize = new Size(870, 500);
             BackColor = Palette.Canvas;
             ForeColor = Ink;
+            ApplyWindowIcon();
             filter.Text = serialSettings.FilterText;
             collapseFilter.Text = serialSettings.CollapseText;
             sendText.Text = serialSettings.SendText;
@@ -333,6 +335,40 @@ namespace SerialCom
         {
             base.OnHandleCreated(e);
             Palette.TitleBar(this);
+            // 标题栏小图标由 Form.Icon 负责，Alt-Tab / 任务栏大图标单独用 256 帧，避免被拉伸放大
+            if (bigIcon != null) SendMessage(Handle, 0x0080, new IntPtr(1), bigIcon.Handle);
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "PrivateExtractIconsW")]
+        static extern uint PrivateExtractIcons(string file, int index, int cx, int cy, IntPtr[] handles, uint[] ids, uint count, uint flags);
+
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr handle);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+        static Icon LoadExecutableIcon(int size)
+        {
+            IntPtr[] handles = new IntPtr[1];
+            uint[] ids = new uint[1];
+            if (PrivateExtractIcons(Application.ExecutablePath, 0, size, size, handles, ids, 1, 0) == 0 || handles[0] == IntPtr.Zero) return null;
+            Icon raw = Icon.FromHandle(handles[0]);
+            Icon copy = (Icon)raw.Clone();
+            raw.Dispose();
+            DestroyIcon(handles[0]);
+            return copy;
+        }
+
+        // 图标取自 exe 内嵌资源（build.bat 的 /win32icon），换图标只改 ico 重新编译即可
+        void ApplyWindowIcon()
+        {
+            int small = SystemInformation.SmallIconSize.Width;
+            if (small <= 0) small = 16;
+            captionIcon = LoadExecutableIcon(small) ?? LoadExecutableIcon(16);
+            if (captionIcon == null) return;
+            Icon = captionIcon;
+            bigIcon = LoadExecutableIcon(256);
         }
 
         protected override void WndProc(ref Message m)
