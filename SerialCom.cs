@@ -50,6 +50,7 @@ namespace SerialCom
         readonly LogButton send = new LogButton("发送", true);
         readonly CheckBox showTimestamps = new ThemeCheck { Text = "显示时间", Size = new Size(92, 34), Checked = true, Margin = new Padding(10, 0, 4, 0) };
         readonly CheckBox follow = new ThemeCheck { Text = "自动滚动", Size = new Size(104, 34), Checked = true, Margin = new Padding(10, 0, 4, 0) };
+        readonly CheckBox autoReconnect = new ThemeCheck { Text = "断线重连", Size = new Size(104, 34), Checked = true, Margin = new Padding(10, 0, 4, 0), AccessibleName = "断线自动重连" };
         readonly CheckBox hexDisplay = new ThemeCheck { Text = "HEX 显示", Size = new Size(100, 34) };
         readonly CheckBox hexSend = new ThemeCheck { Text = "HEX", Size = new Size(62, 34), AccessibleName = "HEX 发送" };
         readonly ComboBox sendEnding = new ThemeCombo { Width = 118, AccessibleName = "发送结束符", FlatStyle = FlatStyle.Flat };
@@ -65,6 +66,7 @@ namespace SerialCom
         readonly Timer poll = new Timer { Interval = 100 };
         readonly Timer filterDelay = new Timer { Interval = 250 };
         readonly Timer saveDelay = new Timer { Interval = 400 };
+        readonly Timer reconnect = new Timer { Interval = 1500 };
         readonly LogHistory history = new LogHistory();
         readonly LogHistory hexHistory = new LogHistory();
         Decoder receiveDecoder = Encoding.UTF8.GetDecoder();
@@ -72,6 +74,11 @@ namespace SerialCom
         Encoding TextEncoding { get { return serial == null ? serialSettings.TextEncoding : connectionEncoding; } }
         SerialSession session;
         bool closingWindow;
+        bool keepConnected, reconnecting;
+        int reconnectTries;
+        bool scanningPorts;
+        int presenceTicks;
+        string reconnectPort = "", reconnectLabel = "";
         long skippedDisplayBytes;
         string archiveError;
         LogHistory ViewHistory { get { return hexDisplay.Checked ? hexHistory : history; } }
@@ -104,6 +111,7 @@ namespace SerialCom
             showTimestamps.Checked = serialSettings.ShowTime;
             hexDisplay.Checked = serialSettings.HexDisplay;
             hexSend.Checked = serialSettings.HexSend;
+            autoReconnect.Checked = serialSettings.AutoReconnect;
             sendEnding.Items.AddRange(new object[] { "不追加", "回车\\r", "换行\\n", "回车换行", "换行回车" });
             sendEnding.SelectedIndex = Array.IndexOf(EndingChoices, serialSettings.LineEnding);
             if (serialSettings.WindowWidth >= 854 && serialSettings.WindowHeight >= 461)
@@ -164,7 +172,7 @@ namespace SerialCom
             };
             output.ContextMenuStrip = logMenu;
             output.Font = new Font("Consolas", 11);
-            body.Controls.Add(ToolbarRow(filterInput, collapseInput, hexDisplay, showTimestamps, follow), 0, 0);
+            body.Controls.Add(ToolbarRow(filterInput, collapseInput, hexDisplay, showTimestamps, follow, autoReconnect), 0, 0);
             body.Controls.Add(status, 0, 1);
             body.Controls.Add(output, 0, 2);
             body.Controls.Add(count, 0, 3);
@@ -177,7 +185,12 @@ namespace SerialCom
 
             refresh.Click += (s, e) => ScanPorts();
             settingsButton.Click += (s, e) => ShowSerialSettings();
-            connect.Click += (s, e) => { if (serial == null) OpenPort(); else ClosePort("已断开"); };
+            connect.Click += (s, e) =>
+            {
+                if (serial != null) ClosePort("已断开");
+                else if (reconnecting) CancelReconnect();
+                else OpenPort();
+            };
             send.Click += (s, e) => SendText();
             sendText.KeyDown += (s, e) =>
             {
@@ -187,7 +200,12 @@ namespace SerialCom
                     SendText();
                 }
             };
-            ports.SelectedIndexChanged += (s, e) => UpdateControls();
+            ports.SelectedIndexChanged += (s, e) =>
+            {
+                PortChoice choice = ports.SelectedItem as PortChoice;
+                if (reconnecting && !scanningPorts && choice != null) { reconnectPort = choice.Name; reconnectLabel = choice.Label; }
+                UpdateControls();
+            };
             filter.TextChanged += (s, e) => { filterDelay.Stop(); filterDelay.Start(); };
             collapseFilter.TextChanged += (s, e) => { filterDelay.Stop(); filterDelay.Start(); };
             filterDelay.Tick += (s, e) => { filterDelay.Stop(); RebuildView(); };
@@ -200,14 +218,22 @@ namespace SerialCom
                 else ScrollToEnd();
             };
             output.UserScrolled += (s, e) => { follow.Checked = output.IsAtBottom; };
+            autoReconnect.CheckedChanged += (s, e) =>
+            {
+                if (!autoReconnect.Checked && reconnecting) CancelReconnect();
+            };
+            autoReconnect.CheckedChanged += QueueSave;
             poll.Tick += (s, e) => ReadPort();
+            reconnect.Tick += (s, e) => ReconnectTick();
             saveDelay.Tick += (s, e) => SaveView();
             FormClosing += (s, e) =>
             {
+                keepConnected = false;
+                reconnect.Stop();
                 if (session != null) { closingWindow = true; e.Cancel = true; ClosePort("正在保存日志并断开…"); }
                 else SaveView();
             };
-            FormClosed += (s, e) => { saveDelay.Dispose(); filterDelay.Dispose(); poll.Dispose(); hints.Dispose(); logMenu.Dispose(); };
+            FormClosed += (s, e) => { saveDelay.Dispose(); filterDelay.Dispose(); poll.Dispose(); reconnect.Dispose(); hints.Dispose(); logMenu.Dispose(); };
             ScanPorts();
             UpdateCount();
             filter.TextChanged += QueueSave;
@@ -219,10 +245,12 @@ namespace SerialCom
             hexSend.CheckedChanged += QueueSave;
             sendEnding.SelectedIndexChanged += QueueSave;
             ports.SelectedIndexChanged += (s, e) => { if (ports.SelectedItem != null) QueueSave(s, e); };
-            baud.SelectedIndexChanged += QueueSave;
+            baud.SelectedIndexChanged += (s, e) => { ChangeBaudRate(); QueueSave(s, e); };
             SizeChanged += QueueSave;
             Shown += (s, e) => { ApplyTheme(); SaveView(); };
             hints.SetToolTip(count, "RAM 档位为文本与 HEX 历史缓存的合计估算预算，各占一半；不含界面、临时对象及程序自身内存。原始日志持续保存，不设上限。\n" + StoragePaths.Root);
+            hints.SetToolTip(autoReconnect, "串口意外断开或通信失败后，每隔约 1.5 秒尝试重新打开当前串口；设备不在时持续等待，不设次数上限。手动断开或取消勾选即停止。重连成功会新建一份接收日志。");
+            hints.SetToolTip(baud, "连接期间也可以切换波特率，立即作用于当前串口。");
         }
 
         void QueueSave(object sender, EventArgs e) { saveDelay.Stop(); saveDelay.Start(); }
@@ -279,8 +307,8 @@ namespace SerialCom
             serialSettings.HexDisplay = hexDisplay.Checked;
             serialSettings.HexSend = hexSend.Checked;
             serialSettings.LineEnding = SelectedEnding;
-            PortChoice selectedPort = ports.SelectedItem as PortChoice;
-            if (selectedPort != null) serialSettings.PortName = selectedPort.Name;
+            serialSettings.AutoReconnect = autoReconnect.Checked;
+            if (ports.SelectedItem != null) serialSettings.PortName = ((PortChoice)ports.SelectedItem).Name;
             if (baud.SelectedItem != null) serialSettings.CurrentBaud = (int)baud.SelectedItem;
             if (WindowState == FormWindowState.Normal)
             {
@@ -444,7 +472,8 @@ namespace SerialCom
         void ScanPorts()
         {
             PortChoice selected = ports.SelectedItem as PortChoice;
-            string previous = selected != null ? selected.Name : serialSettings.PortName;
+            string previous = reconnecting && reconnectPort.Length > 0 ? reconnectPort : selected != null ? selected.Name : serialSettings.PortName;
+            scanningPorts = true;
             ports.Items.Clear();
             try
             {
@@ -458,9 +487,10 @@ namespace SerialCom
                 if (restore != null) ports.SelectedItem = restore;
                 int widest = choices.Select(choice => TextRenderer.MeasureText(choice.ToString(), ports.Font).Width).DefaultIfEmpty(0).Max();
                 ports.DropDownWidth = Math.Min(640, Math.Max(ports.Width, widest + 28));
-                SetStatus(names.Length == 0 ? "未发现串口，请连接设备后刷新。" : "选择串口后连接。", false);
+                if (!reconnecting) SetStatus(names.Length == 0 ? "未发现串口，请连接设备后刷新。" : "选择串口后连接。", false);
             }
             catch (Exception error) { SetStatus(error.Message, true); }
+            finally { scanningPorts = false; }
             UpdateControls();
         }
 
@@ -507,11 +537,11 @@ namespace SerialCom
             PopulateBaudRates();
         }
 
-        void OpenPort()
+        bool OpenPort(bool automatic = false, PortChoice target = null)
         {
-            PortChoice selected = ports.SelectedItem as PortChoice;
-            if (selected == null) return;
-            if (baud.SelectedItem == null) return;
+            PortChoice selected = target ?? ports.SelectedItem as PortChoice;
+            if (selected == null) return false;
+            if (baud.SelectedItem == null) return false;
             int baudRate = (int)baud.SelectedItem;
             string name = selected.Name;
             var next = new SerialPort(name, baudRate, serialSettings.Parity, serialSettings.DataBits, serialSettings.StopBits)
@@ -528,19 +558,45 @@ namespace SerialCom
                 connectionEncoding = serialSettings.TextEncoding;
                 receiveDecoder = connectionEncoding.GetDecoder();
                 serial = next;
+                keepConnected = true;
+                reconnecting = false;
+                reconnectTries = 0;
+                presenceTicks = 0;
+                reconnect.Stop();
+                reconnectPort = selected.Name;
+                reconnectLabel = selected.Label;
+                // 自动重连命中的端口如果刚从设备列表恢复，重新选中它，保持界面一致。
+                PortChoice match = ports.Items.OfType<PortChoice>().FirstOrDefault(choice => choice.Name == selected.Name);
+                if (match == null)
+                {
+                    ports.Items.Add(selected);
+                    ports.SelectedItem = selected;
+                }
+                else if (match != ports.SelectedItem) ports.SelectedItem = match;
                 follow.Checked = true;
                 ScrollToEnd();
                 poll.Start();
-                SetStatus("已连接  " + name + (selected.Label.Length == 0 ? "" : "（" + selected.Label + "）") + "  ·  " + baudRate + "  ·  " + serialSettings.DataBits +
-                    ParityLabel(serialSettings.Parity) + StopBitsLabel(serialSettings.StopBits) +
-                    "  ·  " + HandshakeLabel(serialSettings.Handshake) + "  ·  " + serialSettings.TextEncodingName, false);
+                SetStatus(ConnectionSummary(automatic ? "已自动重连  " : "已连接  ", baudRate, selected), false);
             }
             catch (Exception error)
             {
                 next.Dispose();
-                SetStatus("无法打开 " + name + "。请检查连接或关闭占用串口的程序。 " + error.Message, true);
+                if (!automatic)
+                    SetStatus("无法打开 " + name + "。请检查连接或关闭占用串口的程序。 " + error.Message, true);
+                UpdateControls();
+                return false;
             }
             UpdateControls();
+            return true;
+        }
+
+        string ConnectionSummary(string prefix, int baudRate, PortChoice port)
+        {
+            string name = port != null ? port.Name : reconnectPort.Length > 0 ? reconnectPort : serialSettings.PortName;
+            string label = port != null ? port.Label : reconnectLabel;
+            return prefix + name + (label.Length == 0 ? "" : "（" + label + "）") + "  ·  " + baudRate + "  ·  " + serialSettings.DataBits +
+                ParityLabel(serialSettings.Parity) + StopBitsLabel(serialSettings.StopBits) +
+                "  ·  " + HandshakeLabel(serialSettings.Handshake) + "  ·  " + serialSettings.TextEncodingName;
         }
 
         static string ParityLabel(Parity parity)
@@ -605,9 +661,27 @@ namespace SerialCom
             UpdateHistory(history, (added, removed) => history.Add(line, added, removed));
         }
 
+        void CheckPortPresence()
+        {
+            if (session == null || serial == null) return;
+            string name = serial.PortName;
+            try
+            {
+                if (SerialPort.GetPortNames().Any(port => port.Equals(name, StringComparison.OrdinalIgnoreCase))) return;
+            }
+            catch (Exception) { return; }
+            // 个别驱动拔掉 USB 串口后读取不报错，这里每秒核对一次设备是否还在。
+            session.MarkPortLost("设备已移除。");
+        }
+
         void ReadPort()
         {
             if (session == null) return;
+            if (serial != null && !session.Stopping && ++presenceTicks >= 10)
+            {
+                presenceTicks = 0;
+                CheckPortPresence();
+            }
             long skipped;
             SerialPacket packet = session.TakeDisplay(out skipped);
             if (skipped > 0)
@@ -625,6 +699,7 @@ namespace SerialCom
             // Drain the bounded display queue before completing a normal disconnect.
             if (packet != null) return;
             string error = session.Error;
+            bool portLost = session.PortLost;
             session = null;
             serial = null;
             poll.Stop();
@@ -633,7 +708,17 @@ namespace SerialCom
             if (count > 0) Receive(new string(remaining, 0, count));
             Receive("\n");
             archiveError = error;
-            SetStatus(error == null ? "已断开，日志已保存" : "通信已停止：" + error, error != null);
+            bool auto = !closingWindow && keepConnected && autoReconnect.Checked && portLost;
+            if (auto)
+            {
+                StartReconnecting();
+                SetStatus("连接已断开" + (error == null ? "" : "：" + error) + " · 正在自动重连…", error != null);
+            }
+            else
+            {
+                keepConnected = false;
+                SetStatus(error == null ? "已断开，日志已保存" : "通信已停止：" + error, error != null);
+            }
             UpdateCount();
             UpdateControls();
             if (closingWindow) Close();
@@ -641,9 +726,93 @@ namespace SerialCom
 
         void ClosePort(string message, bool error = false)
         {
-            if (session != null) session.Stop(error ? message : null);
+            if (!error)
+            {
+                keepConnected = false;
+                reconnect.Stop();
+                reconnecting = false;
+                reconnectTries = 0;
+            }
+            if (session != null)
+            {
+                if (error) session.MarkPortLost(message);
+                else session.Stop();
+            }
             SetStatus(message, error);
             UpdateControls();
+        }
+
+        void ChangeBaudRate()
+        {
+            if (baud.SelectedItem == null) return;
+            int rate = (int)baud.SelectedItem;
+            serialSettings.CurrentBaud = rate;
+            if (serial == null || session == null || session.Done || session.Stopping) return;
+            try
+            {
+                serial.BaudRate = rate;
+                SetStatus(ConnectionSummary("已连接  ", rate, ports.SelectedItem as PortChoice), false);
+            }
+            catch (Exception error)
+            {
+                SetStatus("连接中切换波特率失败：" + error.Message + "，请断开后重新连接。", true);
+            }
+        }
+
+        void StartReconnecting()
+        {
+            PortChoice selected = ports.SelectedItem as PortChoice;
+            if (selected != null) { reconnectPort = selected.Name; reconnectLabel = selected.Label; }
+            else if (reconnectPort.Length == 0) { reconnectPort = serialSettings.PortName; reconnectLabel = ""; }
+            reconnecting = true;
+            reconnectTries = 0;
+            reconnect.Stop();
+            reconnect.Start();
+            UpdateControls();
+        }
+
+        void StopReconnecting(string message = null)
+        {
+            reconnect.Stop();
+            reconnecting = false;
+            reconnectTries = 0;
+            if (message != null) SetStatus(message, false);
+            UpdateControls();
+        }
+
+        void CancelReconnect()
+        {
+            keepConnected = false;
+            StopReconnecting("已停止自动重连");
+        }
+
+        void ReconnectTick()
+        {
+            if (closingWindow || !keepConnected || serial != null)
+            {
+                StopReconnecting();
+                return;
+            }
+            PortChoice target = reconnectPort.Length > 0
+                ? new PortChoice(reconnectPort, reconnectLabel)
+                : ports.SelectedItem as PortChoice;
+            if (target == null)
+            {
+                keepConnected = false;
+                StopReconnecting("自动重连已停止：没有可用的串口。");
+                return;
+            }
+            string[] names;
+            try { names = SerialPort.GetPortNames(); }
+            catch (Exception error) { SetStatus("自动重连读取串口列表失败：" + error.Message, true); return; }
+            if (!names.Any(name => name.Equals(target.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                SetStatus("等待 " + target + " 重新接入…", false);
+                return;
+            }
+            reconnectTries++;
+            if (!OpenPort(true, target))
+                SetStatus("自动重连中（第 " + reconnectTries + " 次）：" + target + " 打开失败，稍后重试…", true);
         }
 
         void Receive(string chunk)
@@ -761,10 +930,12 @@ namespace SerialCom
         {
             bool idle = session == null;
             bool stopping = session != null && session.Stopping;
-            ports.Enabled = baud.Enabled = refresh.Enabled = settingsButton.Enabled = idle;
+            ports.Enabled = refresh.Enabled = settingsButton.Enabled = idle;
+            // 波特率在连接期间仍可切换，直接作用于当前串口。
+            baud.Enabled = !stopping;
             send.Enabled = !idle && !stopping;
-            connect.Enabled = !stopping && (!idle || ports.SelectedItem != null);
-            connect.Text = stopping ? "正在断开…" : idle ? "连接串口" : "断开串口";
+            connect.Enabled = !stopping && (reconnecting || !idle || ports.SelectedItem != null);
+            connect.Text = stopping ? "正在断开…" : idle ? (reconnecting ? "停止重连" : "连接串口") : "断开串口";
         }
 
         void SetStatus(string message, bool error)
@@ -807,6 +978,12 @@ namespace SerialCom
         { Bytes = bytes; SentText = sentText; Timestamp = DateTime.Now; }
     }
 
+    // 接收队列满与串口掉线要区别处理：前者不自动重连，避免磁盘异常时反复重开端口。
+    sealed class ReceiveQueueFullException : IOException
+    {
+        internal ReceiveQueueFullException(string message) : base(message) { }
+    }
+
     interface ISerialTransport : IDisposable
     {
         int BytesToRead { get; }
@@ -835,10 +1012,11 @@ namespace SerialCom
         readonly Queue<SerialPacket> sends = new Queue<SerialPacket>();
         int diskBytes, displayBytes, sendBytes;
         long skipped;
-        volatile bool stopping, readerDone, done;
+        volatile bool stopping, readerDone, done, portLost;
         string error;
         internal bool Done { get { return done; } }
         internal bool Stopping { get { return stopping; } }
+        internal bool PortLost { get { return portLost; } }
         internal string Error { get { lock (gate) return error; } }
         internal SerialSession(SerialPort port, string root)
             : this(new SerialTransport(port), root) { }
@@ -851,6 +1029,13 @@ namespace SerialCom
         {
             stopping = true;
             lock (gate) { if (reason != null && error == null) error = reason; System.Threading.Monitor.PulseAll(gate); }
+        }
+
+        // 设备已从系统移除但读取没有报错时，由界面线程标记掉线，走同一套收尾流程。
+        internal void MarkPortLost(string reason)
+        {
+            portLost = true;
+            Stop(reason);
         }
         void Fail(Exception ex) { lock (gate) { if (error == null) error = ex.Message; } Stop(); }
         internal void Send(byte[] bytes, string text)
@@ -908,14 +1093,19 @@ namespace SerialCom
                     lock (gate)
                     {
                         if (diskBytes + bytes.Length > 4194304 || disk.Count >= 4096)
-                            throw new IOException("日志磁盘写入跟不上接收，缓冲队列已满；已停止通信，末尾接收数据可能不完整。");
+                            throw new ReceiveQueueFullException("日志磁盘写入跟不上接收，缓冲队列已满；已停止通信，末尾接收数据可能不完整。");
                         disk.Enqueue(packet); diskBytes += bytes.Length;
                         System.Threading.Monitor.PulseAll(gate);
                     }
                     Display(packet);
                 }
             }
-            catch (Exception ex) { Fail(ex); }
+            catch (Exception ex)
+            {
+                // 仅串口读写异常标记为掉线；日志/缓存错误不触发自动重连。
+                if (!(ex is ReceiveQueueFullException)) portLost = true;
+                Fail(ex);
+            }
             finally
             {
                 try { port.Dispose(); } catch (Exception ex) { Fail(ex); }
@@ -1251,7 +1441,7 @@ namespace SerialCom
         public StopBits StopBits { get; set; }
         public Handshake Handshake { get; set; }
         public string FilterText = "", CollapseText = "", SendText = "", PortName = "";
-        public bool ShowTime = true, Maximized, HexDisplay, HexSend;
+        public bool ShowTime = true, Maximized, HexDisplay, HexSend, AutoReconnect = true;
         public int CurrentBaud, WindowWidth = 1060, WindowHeight = 710;
         public List<SentCommand> SendHistory = new List<SentCommand>();
         public List<KeywordRule> FilterRules = new List<KeywordRule>(), CollapseRules = new List<KeywordRule>();
@@ -1370,6 +1560,7 @@ namespace SerialCom
                     else if (key == "showTime" && bool.TryParse(value, out flag)) settings.ShowTime = flag;
                     else if (key == "hexDisplay" && bool.TryParse(value, out flag)) settings.HexDisplay = flag;
                     else if (key == "hexSend" && bool.TryParse(value, out flag)) settings.HexSend = flag;
+                    else if (key == "autoReconnect" && bool.TryParse(value, out flag)) settings.AutoReconnect = flag;
                     else if (key == "maximized" && bool.TryParse(value, out flag)) settings.Maximized = flag;
                     else if (key == "currentBaud" && int.TryParse(value, out number) && number > 0) { settings.CurrentBaud = number; currentBaudLoaded = true; }
                     else if (key == "windowWidth" && int.TryParse(value, out number) && number >= 854 && number <= 10000) settings.WindowWidth = number;
@@ -1430,6 +1621,7 @@ namespace SerialCom
                 "showTime=" + ShowTime,
                 "hexDisplay=" + HexDisplay,
                 "hexSend=" + HexSend,
+                "autoReconnect=" + AutoReconnect,
                 "sendEnding=" + LineEnding,
                 "windowWidth=" + WindowWidth,
                 "windowHeight=" + WindowHeight,
@@ -1471,6 +1663,7 @@ namespace SerialCom
             CollapseRules = other.CollapseRules.Select(rule => new KeywordRule(rule.Text, rule.Enabled)).ToList();
             SendText = other.SendText; PortName = other.PortName;
             ShowTime = other.ShowTime;
+            AutoReconnect = other.AutoReconnect;
             HexDisplay = other.HexDisplay; HexSend = other.HexSend;
             LineEnding = other.LineEnding;
             SendHistory = new List<SentCommand>(other.SendHistory);
