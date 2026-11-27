@@ -15,9 +15,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("SerialCom")]
 [assembly: System.Reflection.AssemblyProduct("SerialCom")]
 [assembly: System.Reflection.AssemblyDescription("SerialCom 串口助手")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("V1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("V1.0.1")]
 
 namespace SerialCom
 {
@@ -39,7 +39,7 @@ namespace SerialCom
         static Color Ink { get { return Palette.Ink; } }
         static Color Muted { get { return Palette.Muted; } }
         const int DisplayLimit = 120000;
-        readonly ComboBox ports = new ThemeCombo { Width = 108 };
+        readonly ComboBox ports = new ThemeCombo { Width = 196 };
         readonly ComboBox baud = new ThemeCombo { Width = 112, AccessibleName = "波特率" };
         readonly TextBox filter = new TextBox { BorderStyle = BorderStyle.None, Width = 200, AccessibleName = "筛选内容" };
         readonly TextBox collapseFilter = new TextBox { BorderStyle = BorderStyle.None, Width = 200, AccessibleName = "折叠内容" };
@@ -279,7 +279,8 @@ namespace SerialCom
             serialSettings.HexDisplay = hexDisplay.Checked;
             serialSettings.HexSend = hexSend.Checked;
             serialSettings.LineEnding = SelectedEnding;
-            if (ports.SelectedItem != null) serialSettings.PortName = (string)ports.SelectedItem;
+            PortChoice selectedPort = ports.SelectedItem as PortChoice;
+            if (selectedPort != null) serialSettings.PortName = selectedPort.Name;
             if (baud.SelectedItem != null) serialSettings.CurrentBaud = (int)baud.SelectedItem;
             if (WindowState == FormWindowState.Normal)
             {
@@ -442,15 +443,21 @@ namespace SerialCom
 
         void ScanPorts()
         {
-            string previous = ports.SelectedItem as string ?? serialSettings.PortName;
+            PortChoice selected = ports.SelectedItem as PortChoice;
+            string previous = selected != null ? selected.Name : serialSettings.PortName;
             ports.Items.Clear();
             try
             {
                 string[] names = SerialPort.GetPortNames().OrderBy(p => p.Length).ThenBy(p => p).ToArray();
-                ports.Items.AddRange(names);
-                if (names.Contains(previous)) ports.SelectedItem = previous;
-                else if (names.Contains("COM30")) ports.SelectedItem = "COM30";
-                else if (names.Length == 1) ports.SelectedIndex = 0;
+                Dictionary<string, string> labels = PortCatalog.Descriptions();
+                PortChoice[] choices = names.Select(name => new PortChoice(name, labels.ContainsKey(name) ? labels[name] : "")).ToArray();
+                ports.Items.AddRange(choices);
+                PortChoice restore = choices.FirstOrDefault(choice => choice.Name == previous)
+                    ?? choices.FirstOrDefault(choice => choice.Name == "COM30")
+                    ?? (choices.Length == 1 ? choices[0] : null);
+                if (restore != null) ports.SelectedItem = restore;
+                int widest = choices.Select(choice => TextRenderer.MeasureText(choice.ToString(), ports.Font).Width).DefaultIfEmpty(0).Max();
+                ports.DropDownWidth = Math.Min(640, Math.Max(ports.Width, widest + 28));
                 SetStatus(names.Length == 0 ? "未发现串口，请连接设备后刷新。" : "选择串口后连接。", false);
             }
             catch (Exception error) { SetStatus(error.Message, true); }
@@ -502,10 +509,11 @@ namespace SerialCom
 
         void OpenPort()
         {
-            if (ports.SelectedItem == null) return;
+            PortChoice selected = ports.SelectedItem as PortChoice;
+            if (selected == null) return;
             if (baud.SelectedItem == null) return;
             int baudRate = (int)baud.SelectedItem;
-            string name = (string)ports.SelectedItem;
+            string name = selected.Name;
             var next = new SerialPort(name, baudRate, serialSettings.Parity, serialSettings.DataBits, serialSettings.StopBits)
             {
                 Encoding = serialSettings.TextEncoding, Handshake = serialSettings.Handshake, DtrEnable = false, RtsEnable = false,
@@ -523,7 +531,7 @@ namespace SerialCom
                 follow.Checked = true;
                 ScrollToEnd();
                 poll.Start();
-                SetStatus("已连接  " + name + "  ·  " + baudRate + "  ·  " + serialSettings.DataBits +
+                SetStatus("已连接  " + name + (selected.Label.Length == 0 ? "" : "（" + selected.Label + "）") + "  ·  " + baudRate + "  ·  " + serialSettings.DataBits +
                     ParityLabel(serialSettings.Parity) + StopBitsLabel(serialSettings.StopBits) +
                     "  ·  " + HandshakeLabel(serialSettings.Handshake) + "  ·  " + serialSettings.TextEncodingName, false);
             }
@@ -973,7 +981,7 @@ namespace SerialCom
         {
             Dispose();
             DateTime opened = clock();
-            string session = opened.ToString("HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            string session = opened.ToString("HH-mm-ss", System.Globalization.CultureInfo.InvariantCulture);
             string folder = Path.Combine(root, opened.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
             Directory.CreateDirectory(folder);
             try
@@ -2234,6 +2242,92 @@ namespace SerialCom
         {
             e.Graphics.Clear(Parent == null ? Palette.Surface : Parent.BackColor);
             LogStyle.Paint(e.Graphics, ClientRectangle, 12, Palette.Input, ContainsFocus ? MonitorWindow.Blue : Palette.Edge);
+        }
+    }
+
+    // 下拉框条目：保留纯端口名给 SerialPort，描述只用于界面显示。
+    sealed class PortChoice
+    {
+        public readonly string Name;
+        public readonly string Label;
+        public PortChoice(string name, string label)
+        {
+            Name = name;
+            Label = label ?? "";
+        }
+        public override string ToString() { return Label.Length == 0 ? Name : Name + "  " + Label; }
+    }
+
+    // 从设备管理器“端口 (COM 和 LPT)”读取设备描述，如 COM3 -> USB UART。
+    static class PortCatalog
+    {
+        static readonly Guid PortsClass = new Guid("4d36e978-e325-11ce-bfc1-08002be10318");
+        const uint DIGCF_PRESENT = 0x00000002;
+        const uint SPDRP_DEVICEDESC = 0x00000000;
+        const uint SPDRP_FRIENDLYNAME = 0x0000000C;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct DeviceInfo
+        {
+            public uint Size;
+            public Guid ClassGuid;
+            public uint Instance;
+            public IntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, IntPtr enumerator, IntPtr parent, uint flags);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetupDiEnumDeviceInfo(IntPtr set, uint index, ref DeviceInfo info);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetupDiGetDeviceRegistryProperty(IntPtr set, ref DeviceInfo info, uint property,
+            out uint propertyType, byte[] buffer, uint bufferSize, out uint required);
+
+        [DllImport("setupapi.dll")]
+        static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+        // 返回 端口名 -> 描述；取不到描述或调用失败时返回空表，界面只显示端口名。
+        public static Dictionary<string, string> Descriptions()
+        {
+            var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Guid portsClass = PortsClass;
+            IntPtr set = SetupDiGetClassDevs(ref portsClass, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT);
+            if (set == IntPtr.Zero) return labels;
+            try
+            {
+                var info = new DeviceInfo();
+                info.Size = (uint)Marshal.SizeOf(typeof(DeviceInfo));
+                for (uint index = 0; SetupDiEnumDeviceInfo(set, index, ref info); index++)
+                {
+                    string friendly = ReadProperty(set, ref info, SPDRP_FRIENDLYNAME);
+                    if (friendly == null) friendly = ReadProperty(set, ref info, SPDRP_DEVICEDESC);
+                    if (friendly == null) continue;
+                    // 设备名末尾带端口号，中文系统也可能用全角括号。
+                    Match match = Regex.Match(friendly, @"[（(]\s*(COM\d+)\s*[)）]", RegexOptions.IgnoreCase);
+                    if (!match.Success) continue;
+                    string port = match.Groups[1].Value.ToUpperInvariant();
+                    string label = friendly.Substring(0, match.Index).Trim();
+                    if (label.Length > 0 && !labels.ContainsKey(port)) labels[port] = label;
+                }
+            }
+            catch (Exception) { }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+            return labels;
+        }
+
+        static string ReadProperty(IntPtr set, ref DeviceInfo info, uint property)
+        {
+            uint type, required = 0;
+            byte[] buffer = new byte[1024];
+            if (!SetupDiGetDeviceRegistryProperty(set, ref info, property, out type, buffer, (uint)buffer.Length, out required))
+            {
+                if (required <= 2 || required > 8192) return null;
+                buffer = new byte[required];
+                if (!SetupDiGetDeviceRegistryProperty(set, ref info, property, out type, buffer, required, out required)) return null;
+            }
+            return Encoding.Unicode.GetString(buffer).TrimEnd('\0');
         }
     }
 
