@@ -50,7 +50,6 @@ namespace SerialCom
         readonly LogButton send = new LogButton("发送", true);
         readonly CheckBox showTimestamps = new ThemeCheck { Text = "显示时间", Size = new Size(92, 34), Checked = true, Margin = new Padding(10, 0, 4, 0) };
         readonly CheckBox follow = new ThemeCheck { Text = "自动滚动", Size = new Size(104, 34), Checked = true, Margin = new Padding(10, 0, 4, 0) };
-        readonly CheckBox autoReconnect = new ThemeCheck { Text = "断线重连", Size = new Size(104, 34), Checked = true, Margin = new Padding(10, 0, 4, 0), AccessibleName = "断线自动重连" };
         readonly CheckBox hexDisplay = new ThemeCheck { Text = "HEX 显示", Size = new Size(100, 34) };
         readonly CheckBox hexSend = new ThemeCheck { Text = "HEX", Size = new Size(62, 34), AccessibleName = "HEX 发送" };
         readonly ComboBox sendEnding = new ThemeCombo { Width = 118, AccessibleName = "发送结束符", FlatStyle = FlatStyle.Flat };
@@ -111,7 +110,6 @@ namespace SerialCom
             showTimestamps.Checked = serialSettings.ShowTime;
             hexDisplay.Checked = serialSettings.HexDisplay;
             hexSend.Checked = serialSettings.HexSend;
-            autoReconnect.Checked = serialSettings.AutoReconnect;
             sendEnding.Items.AddRange(new object[] { "不追加", "回车\\r", "换行\\n", "回车换行", "换行回车" });
             sendEnding.SelectedIndex = Array.IndexOf(EndingChoices, serialSettings.LineEnding);
             if (serialSettings.WindowWidth >= 854 && serialSettings.WindowHeight >= 461)
@@ -172,7 +170,7 @@ namespace SerialCom
             };
             output.ContextMenuStrip = logMenu;
             output.Font = new Font("Consolas", 11);
-            body.Controls.Add(ToolbarRow(filterInput, collapseInput, hexDisplay, showTimestamps, follow, autoReconnect), 0, 0);
+            body.Controls.Add(ToolbarRow(filterInput, collapseInput, hexDisplay, showTimestamps, follow), 0, 0);
             body.Controls.Add(status, 0, 1);
             body.Controls.Add(output, 0, 2);
             body.Controls.Add(count, 0, 3);
@@ -218,11 +216,6 @@ namespace SerialCom
                 else ScrollToEnd();
             };
             output.UserScrolled += (s, e) => { follow.Checked = output.IsAtBottom; };
-            autoReconnect.CheckedChanged += (s, e) =>
-            {
-                if (!autoReconnect.Checked && reconnecting) CancelReconnect();
-            };
-            autoReconnect.CheckedChanged += QueueSave;
             poll.Tick += (s, e) => ReadPort();
             reconnect.Tick += (s, e) => ReconnectTick();
             saveDelay.Tick += (s, e) => SaveView();
@@ -249,7 +242,6 @@ namespace SerialCom
             SizeChanged += QueueSave;
             Shown += (s, e) => { ApplyTheme(); SaveView(); };
             hints.SetToolTip(count, "RAM 档位为文本与 HEX 历史缓存的合计估算预算，各占一半；不含界面、临时对象及程序自身内存。原始日志持续保存，不设上限。\n" + StoragePaths.Root);
-            hints.SetToolTip(autoReconnect, "串口意外断开或通信失败后，每隔约 1.5 秒尝试重新打开当前串口；设备不在时持续等待，不设次数上限。手动断开或取消勾选即停止。重连成功会新建一份接收日志。");
             hints.SetToolTip(baud, "连接期间也可以切换波特率，立即作用于当前串口。");
         }
 
@@ -307,7 +299,6 @@ namespace SerialCom
             serialSettings.HexDisplay = hexDisplay.Checked;
             serialSettings.HexSend = hexSend.Checked;
             serialSettings.LineEnding = SelectedEnding;
-            serialSettings.AutoReconnect = autoReconnect.Checked;
             if (ports.SelectedItem != null) serialSettings.PortName = ((PortChoice)ports.SelectedItem).Name;
             if (baud.SelectedItem != null) serialSettings.CurrentBaud = (int)baud.SelectedItem;
             if (WindowState == FormWindowState.Normal)
@@ -708,7 +699,7 @@ namespace SerialCom
             if (count > 0) Receive(new string(remaining, 0, count));
             Receive("\n");
             archiveError = error;
-            bool auto = !closingWindow && keepConnected && autoReconnect.Checked && portLost;
+            bool auto = !closingWindow && keepConnected && portLost;
             if (auto)
             {
                 StartReconnecting();
@@ -1441,7 +1432,7 @@ namespace SerialCom
         public StopBits StopBits { get; set; }
         public Handshake Handshake { get; set; }
         public string FilterText = "", CollapseText = "", SendText = "", PortName = "";
-        public bool ShowTime = true, Maximized, HexDisplay, HexSend, AutoReconnect = true;
+        public bool ShowTime = true, Maximized, HexDisplay, HexSend;
         public int CurrentBaud, WindowWidth = 1060, WindowHeight = 710;
         public List<SentCommand> SendHistory = new List<SentCommand>();
         public List<KeywordRule> FilterRules = new List<KeywordRule>(), CollapseRules = new List<KeywordRule>();
@@ -1560,7 +1551,6 @@ namespace SerialCom
                     else if (key == "showTime" && bool.TryParse(value, out flag)) settings.ShowTime = flag;
                     else if (key == "hexDisplay" && bool.TryParse(value, out flag)) settings.HexDisplay = flag;
                     else if (key == "hexSend" && bool.TryParse(value, out flag)) settings.HexSend = flag;
-                    else if (key == "autoReconnect" && bool.TryParse(value, out flag)) settings.AutoReconnect = flag;
                     else if (key == "maximized" && bool.TryParse(value, out flag)) settings.Maximized = flag;
                     else if (key == "currentBaud" && int.TryParse(value, out number) && number > 0) { settings.CurrentBaud = number; currentBaudLoaded = true; }
                     else if (key == "windowWidth" && int.TryParse(value, out number) && number >= 854 && number <= 10000) settings.WindowWidth = number;
@@ -1621,7 +1611,6 @@ namespace SerialCom
                 "showTime=" + ShowTime,
                 "hexDisplay=" + HexDisplay,
                 "hexSend=" + HexSend,
-                "autoReconnect=" + AutoReconnect,
                 "sendEnding=" + LineEnding,
                 "windowWidth=" + WindowWidth,
                 "windowHeight=" + WindowHeight,
@@ -1663,7 +1652,6 @@ namespace SerialCom
             CollapseRules = other.CollapseRules.Select(rule => new KeywordRule(rule.Text, rule.Enabled)).ToList();
             SendText = other.SendText; PortName = other.PortName;
             ShowTime = other.ShowTime;
-            AutoReconnect = other.AutoReconnect;
             HexDisplay = other.HexDisplay; HexSend = other.HexSend;
             LineEnding = other.LineEnding;
             SendHistory = new List<SentCommand>(other.SendHistory);
