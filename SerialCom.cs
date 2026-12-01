@@ -53,6 +53,10 @@ namespace SerialCom
         readonly CheckBox hexDisplay = new ThemeCheck { Text = "HEX 显示", Size = new Size(100, 34) };
         readonly CheckBox hexSend = new ThemeCheck { Text = "HEX", Size = new Size(62, 34), AccessibleName = "HEX 发送" };
         readonly ComboBox sendEnding = new ThemeCombo { Width = 118, AccessibleName = "发送结束符", FlatStyle = FlatStyle.Flat };
+        readonly TextBox sendInterval = new TextBox { BorderStyle = BorderStyle.None, AccessibleName = "定时发送间隔毫秒" };
+        readonly ThemeInput intervalBox;
+        readonly Timer sendTimer = new Timer();
+        int sendIntervalMs;
         static readonly SendEnding[] EndingChoices = { SendEnding.None, SendEnding.CR, SendEnding.LF, SendEnding.CRLF, SendEnding.LFCR };
         SendEnding SelectedEnding { get { return sendEnding.SelectedIndex >= 0 ? EndingChoices[sendEnding.SelectedIndex] : SendEnding.None; } }
         readonly ToolTip hints = new ToolTip();
@@ -93,6 +97,8 @@ namespace SerialCom
         public MonitorWindow(bool persistSettings = true)
         {
             this.persistSettings = persistSettings;
+            intervalBox = new ThemeInput(sendInterval, "ms") { Width = 64, Padding = new Padding(6, 0, 6, 0) };
+            sendInterval.TextAlign = HorizontalAlignment.Center;
             Palette.SetTheme(serialSettings.Theme);
             ApplyCacheBudget();
             Text = "SerialCom " + Application.ProductVersion;
@@ -112,6 +118,7 @@ namespace SerialCom
             hexSend.Checked = serialSettings.HexSend;
             sendEnding.Items.AddRange(new object[] { "不追加", "回车\\r", "换行\\n", "回车换行", "换行回车" });
             sendEnding.SelectedIndex = Array.IndexOf(EndingChoices, serialSettings.LineEnding);
+            sendInterval.Text = serialSettings.SendIntervalMs > 0 ? serialSettings.SendIntervalMs.ToString() : "";
             if (serialSettings.WindowWidth >= 854 && serialSettings.WindowHeight >= 461)
                 ClientSize = new Size(serialSettings.WindowWidth, serialSettings.WindowHeight);
             if (serialSettings.Maximized) WindowState = FormWindowState.Maximized;
@@ -132,9 +139,10 @@ namespace SerialCom
             hints.SetToolTip(collapseInput, "请输入折叠内容，可以用|分割");
             hints.SetToolTip(collapseFilter, "请输入折叠内容，可以用|分割");
             var sendInput = new CommandInput(sendText, () => serialSettings.SendHistory, SelectCommand, DeleteCommand);
-            layout.Controls.Add(SendToolbar(sendInput, hexSend, sendEnding, send), 0, 2);
+            layout.Controls.Add(SendToolbar(sendInput, hexSend, sendEnding, intervalBox, send), 0, 2);
             hints.SetToolTip(hexSend, "按原始字节发送。示例：01 02 FF 或 0102FF；结束符由右侧下拉框决定。");
             hints.SetToolTip(sendEnding, "不追加：不发送结束符；回车：0D；换行：0A；回车换行：0D 0A；换行回车：0A 0D。文本与 HEX 模式均适用。");
+            hints.SetToolTip(sendInterval, "定时发送间隔，输入后按回车生效：0 不发送，其他值（如 2000）表示每 2000 ms 自动发送一次，范围 1–3600000。");
             hints.SetToolTip(hexDisplay, "显示原始收发字节，每行最多 16 字节，保留 00、回车和换行等字节。");
             hints.SetToolTip(sendInput, "文本模式使用串口设置中的编码（UTF-8 / GBK）；HEX 模式按字节发送。连接期间修改编码在下次连接生效。");
 
@@ -190,6 +198,15 @@ namespace SerialCom
                 else OpenPort();
             };
             send.Click += (s, e) => SendText();
+            sendTimer.Tick += (s, e) => TimedSendTick();
+            sendInterval.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.Handled = e.SuppressKeyPress = true;
+                    ApplyTimedSendSetting();
+                }
+            };
             sendText.KeyDown += (s, e) =>
             {
                 if (e.KeyCode == Keys.Enter)
@@ -226,12 +243,13 @@ namespace SerialCom
                 if (session != null) { closingWindow = true; e.Cancel = true; ClosePort("正在保存日志并断开…"); }
                 else SaveView();
             };
-            FormClosed += (s, e) => { saveDelay.Dispose(); filterDelay.Dispose(); poll.Dispose(); reconnect.Dispose(); hints.Dispose(); logMenu.Dispose(); };
+            FormClosed += (s, e) => { saveDelay.Dispose(); filterDelay.Dispose(); poll.Dispose(); reconnect.Dispose(); sendTimer.Dispose(); hints.Dispose(); logMenu.Dispose(); };
             ScanPorts();
             UpdateCount();
             filter.TextChanged += QueueSave;
             collapseFilter.TextChanged += QueueSave;
             sendText.TextChanged += QueueSave;
+            sendInterval.TextChanged += QueueSave;
             showTimestamps.CheckedChanged += QueueSave;
             hexDisplay.CheckedChanged += QueueSave;
             hexSend.CheckedChanged += ChangeSendMode;
@@ -295,6 +313,7 @@ namespace SerialCom
             KeywordRules.Sync(serialSettings.FilterRules, filter.Text);
             KeywordRules.Sync(serialSettings.CollapseRules, collapseFilter.Text);
             serialSettings.SendText = sendText.Text;
+            serialSettings.SendIntervalMs = TryGetInterval() ? sendIntervalMs : 0;
             serialSettings.ShowTime = showTimestamps.Checked;
             serialSettings.HexDisplay = hexDisplay.Checked;
             serialSettings.HexSend = hexSend.Checked;
@@ -430,11 +449,12 @@ namespace SerialCom
             return row;
         }
 
-        static Control SendToolbar(Control input, Control mode, Control ending, Control sendButton)
+        static Control SendToolbar(Control input, Control mode, Control ending, Control interval, Control sendButton)
         {
             var card = new LogCard { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(12, 2, 12, 2) };
-            var row = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 4, RowCount = 1 };
+            var row = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 5, RowCount = 1 };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -450,7 +470,10 @@ namespace SerialCom
             ending.Anchor = AnchorStyles.None;
             ending.Margin = new Padding(4, 0, 8, 0);
             row.Controls.Add(ending, 2, 0);
-            row.Controls.Add(sendButton, 3, 0);
+            interval.Anchor = AnchorStyles.None;
+            interval.Margin = new Padding(4, 0, 12, 0);
+            row.Controls.Add(interval, 3, 0);
+            row.Controls.Add(sendButton, 4, 0);
             card.Controls.Add(row);
             return card;
         }
@@ -644,6 +667,42 @@ namespace SerialCom
             {
                 ClosePort("串口发送失败。 " + error.Message, true);
             }
+        }
+
+        bool TryGetInterval()
+        {
+            sendIntervalMs = 0;
+            int value;
+            if (!int.TryParse(sendInterval.Text.Trim(), out value)) return false;
+            if (value < 0 || value > 3600000) return false;
+            sendIntervalMs = value;
+            return true;
+        }
+
+        void ApplyTimedSendSetting()
+        {
+            if (!TryGetInterval())
+            {
+                sendTimer.Stop();
+                SetStatus("定时发送间隔无效：输入 0 关闭定时发送，其他 1–3600000 的数值表示间隔毫秒数。", true);
+                return;
+            }
+            if (sendIntervalMs == 0)
+            {
+                if (sendTimer.Enabled) { sendTimer.Stop(); SetStatus("定时发送已关闭。", false); }
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(sendText.Text)) { sendTimer.Stop(); SetStatus("发送内容为空，定时发送未开启。", true); return; }
+            sendTimer.Interval = sendIntervalMs;
+            sendTimer.Start();
+            SetStatus("定时发送已开启：每 " + sendIntervalMs + " ms 发送一次。", false);
+        }
+
+        void TimedSendTick()
+        {
+            if (serial == null || session == null || session.Stopping) return;
+            if (string.IsNullOrWhiteSpace(sendText.Text)) return;
+            SendText();
         }
 
         void AddSentLine(string text)
@@ -1433,6 +1492,7 @@ namespace SerialCom
         public Handshake Handshake { get; set; }
         public string FilterText = "", CollapseText = "", SendText = "", PortName = "";
         public bool ShowTime = true, Maximized, HexDisplay, HexSend;
+        public int SendIntervalMs;
         public int CurrentBaud, WindowWidth = 1060, WindowHeight = 710;
         public List<SentCommand> SendHistory = new List<SentCommand>();
         public List<KeywordRule> FilterRules = new List<KeywordRule>(), CollapseRules = new List<KeywordRule>();
@@ -1523,6 +1583,7 @@ namespace SerialCom
                         }
                     }
                     else if (key == "send") settings.SendText = Decode(line.Substring(separator + 1));
+                    else if (key == "sendIntervalMs" && int.TryParse(value, out number) && number >= 0 && number <= 3600000) settings.SendIntervalMs = number;
                     else if (key == "sendEnding")
                     {
                         SendEnding parsed;
@@ -1608,6 +1669,7 @@ namespace SerialCom
                 "filter=" + Encode(FilterText),
                 "collapse=" + Encode(CollapseText),
                 "send=" + Encode(SendText),
+                "sendIntervalMs=" + SendIntervalMs,
                 "showTime=" + ShowTime,
                 "hexDisplay=" + HexDisplay,
                 "hexSend=" + HexSend,
