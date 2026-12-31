@@ -15,9 +15,9 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("SerialCom")]
 [assembly: System.Reflection.AssemblyProduct("SerialCom")]
 [assembly: System.Reflection.AssemblyDescription("SerialCom 串口助手")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("V1.0.1")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("V1.0.2")]
 
 namespace SerialCom
 {
@@ -259,7 +259,7 @@ namespace SerialCom
             baud.SelectedIndexChanged += (s, e) => { ChangeBaudRate(); QueueSave(s, e); };
             SizeChanged += QueueSave;
             Shown += (s, e) => { ApplyTheme(); SaveView(); };
-            hints.SetToolTip(count, "RAM 档位为文本与 HEX 历史缓存的合计估算预算，各占一半；不含界面、临时对象及程序自身内存。原始日志持续保存，不设上限。\n" + StoragePaths.Root);
+            hints.SetToolTip(count, "RAM 档位为文本与 HEX 历史缓存的合计估算预算，各占一半；不含界面、临时对象及程序自身内存。收发日志持续保存，不设上限。\n" + StoragePaths.Root);
             hints.SetToolTip(baud, "连接期间也可以切换波特率，立即作用于当前串口。");
         }
 
@@ -1055,6 +1055,7 @@ namespace SerialCom
     sealed class SerialSession
     {
         readonly ISerialTransport port;
+        readonly Encoding logEncoding;
         readonly string root;
         readonly object gate = new object();
         readonly Queue<SerialPacket> disk = new Queue<SerialPacket>();
@@ -1069,10 +1070,11 @@ namespace SerialCom
         internal bool PortLost { get { return portLost; } }
         internal string Error { get { lock (gate) return error; } }
         internal SerialSession(SerialPort port, string root)
-            : this(new SerialTransport(port), root) { }
-        internal SerialSession(ISerialTransport port, string root)
+            : this(new SerialTransport(port), root, port.Encoding) { }
+        internal SerialSession(ISerialTransport port, string root, Encoding encoding = null)
         {
             this.port = port; this.root = root;
+            logEncoding = encoding ?? Encoding.UTF8;
             new System.Threading.Thread(WriteLoop) { IsBackground = true, Name = "SerialCom log" }.Start();
         }
         internal void Stop(string reason = null)
@@ -1125,6 +1127,20 @@ namespace SerialCom
                 }
             }
         }
+        // The port worker orders successful writes and reads for both consumers.
+        void Record(SerialPacket packet)
+        {
+            lock (gate)
+            {
+                if (diskBytes + packet.Bytes.Length > 4194304 || disk.Count >= 4096)
+                    throw new ReceiveQueueFullException("日志写入队列已满，已停止通信，末尾收发记录可能不完整。");
+                disk.Enqueue(packet);
+                diskBytes += packet.Bytes.Length;
+                System.Threading.Monitor.PulseAll(gate);
+            }
+            Display(packet);
+        }
+
         void ReadLoop()
         {
             try
@@ -1133,21 +1149,18 @@ namespace SerialCom
                 {
                     SerialPacket tx = null;
                     lock (gate) if (sends.Count > 0) { tx = sends.Dequeue(); sendBytes -= tx.Bytes.Length; }
-                    if (tx != null) { port.Write(tx.Bytes, 0, tx.Bytes.Length); Display(tx); }
+                    if (tx != null)
+                    {
+                        port.Write(tx.Bytes, 0, tx.Bytes.Length);
+                        // Timestamp the completed write, not the earlier UI request.
+                        Record(new SerialPacket(tx.Bytes, tx.SentText));
+                    }
                     int available = Math.Min(port.BytesToRead, 16384);
                     if (available == 0) { System.Threading.Thread.Sleep(5); continue; }
                     byte[] bytes = new byte[available];
                     int read = port.Read(bytes, 0, bytes.Length);
                     if (read != bytes.Length) Array.Resize(ref bytes, read);
-                    var packet = new SerialPacket(bytes);
-                    lock (gate)
-                    {
-                        if (diskBytes + bytes.Length > 4194304 || disk.Count >= 4096)
-                            throw new ReceiveQueueFullException("日志磁盘写入跟不上接收，缓冲队列已满；已停止通信，末尾接收数据可能不完整。");
-                        disk.Enqueue(packet); diskBytes += bytes.Length;
-                        System.Threading.Monitor.PulseAll(gate);
-                    }
-                    Display(packet);
+                    Record(new SerialPacket(bytes));
                 }
             }
             catch (Exception ex)
@@ -1183,7 +1196,11 @@ namespace SerialCom
                             if (disk.Count > 0) { packet = disk.Dequeue(); diskBytes -= packet.Bytes.Length; }
                             else if (readerDone) break;
                         }
-                        if (packet != null) archive.Write(packet.Bytes, packet.Timestamp);
+                        if (packet != null)
+                        {
+                            if (packet.SentText == null) archive.Write(packet.Bytes, packet.Timestamp);
+                            else archive.WriteSent(packet.SentText, packet.Timestamp, logEncoding);
+                        }
                         if (flushClock.ElapsedMilliseconds >= 1000) { archive.Flush(); flushClock.Restart(); }
                     }
                     archive.Flush();
@@ -1252,6 +1269,21 @@ namespace SerialCom
         static FileStream Open(string path)
         {
             return new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 65536, FileOptions.SequentialScan);
+        }
+
+        internal void WriteSent(string text, DateTime timestamp, Encoding encoding)
+        {
+            if (received == null) throw new IOException("日志会话尚未打开。");
+            string prefix = "[" + timestamp.ToString("HH:mm:ss.fff",
+                System.Globalization.CultureInfo.InvariantCulture) + "]<- ";
+            // Keep each command on one line, even after a device prompt without a newline.
+            string command = text.Replace("\r", "\\r").Replace("\n", "\\n");
+            byte[] line = encoding.GetBytes((atLineStart ? "" : Environment.NewLine)
+                + prefix + command + Environment.NewLine);
+            received.Write(line, 0, line.Length);
+            atLineStart = true;
+            pendingNewline = 0;
+            dirty = true;
         }
 
         internal void Write(byte[] bytes)
@@ -2280,7 +2312,7 @@ namespace SerialCom
     sealed class CommandInput : ThemeInput
     {
         readonly Button arrow;
-        readonly ContextMenuStrip menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = false };
+        readonly HistoryMenu menu = new HistoryMenu { ShowImageMargin = false, ShowCheckMargin = false };
         readonly Func<IEnumerable<SentCommand>> commands;
         readonly Action<SentCommand> selected;
         readonly Action<SentCommand> deleted;
@@ -2350,6 +2382,58 @@ namespace SerialCom
         {
             if (disposing) menu.Dispose();
             base.Dispose(disposing);
+        }
+
+        // Wheel messages may go to the focused editor instead of the popup.
+        internal sealed class HistoryMenu : ContextMenuStrip, IMessageFilter
+        {
+            int wheelDelta;
+
+            public HistoryMenu()
+            {
+                Opened += (s, e) => { wheelDelta = 0; Application.AddMessageFilter(this); };
+                Closed += (s, e) => Application.RemoveMessageFilter(this);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) Application.RemoveMessageFilter(this);
+                base.Dispose(disposing);
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                const int WM_MOUSEWHEEL = 0x020A;
+                if (m.Msg != WM_MOUSEWHEEL || !Visible) return false;
+                int pos = unchecked((int)m.LParam.ToInt64());
+                if (!Bounds.Contains((short)pos, pos >> 16)) return false;
+
+                wheelDelta += (short)(m.WParam.ToInt64() >> 16);
+                int detent = SystemInformation.MouseWheelScrollDelta;
+                int steps = wheelDelta / detent;
+                wheelDelta %= detent;
+                if (steps == 0 || Items.Count < 2) return true;
+
+                Rectangle view = DisplayRectangle;
+                int lines = SystemInformation.MouseWheelScrollLines;
+                if (lines < 0) lines = Math.Max(1, view.Height / Items[0].Height);
+                bool down = steps < 0;
+                int edge = down ? Items.Count - 1 : 0;
+                int direction = down ? 1 : -1;
+                while (edge >= 0 && edge < Items.Count && (Items[edge].Bounds.Top < view.Top || Items[edge].Bounds.Bottom > view.Bottom))
+                    edge -= direction;
+                if (edge < 0 || edge >= Items.Count) return true;
+                int target = Math.Max(0, Math.Min(Items.Count - 1, edge - steps * lines));
+                if (target != edge)
+                {
+                    Items[edge].Select();
+                    for (int i = edge; i != target; i += direction)
+                        ProcessDialogKey(down ? Keys.Down : Keys.Up);
+                    var hovered = GetItemAt(PointToClient(new Point((short)pos, pos >> 16))) as HistoryMenuItem;
+                    if (hovered != null) hovered.Select();
+                }
+                return true;
+            }
         }
 
         internal sealed class HistoryMenuItem : ToolStripMenuItem
